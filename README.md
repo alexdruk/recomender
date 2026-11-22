@@ -131,7 +131,8 @@ ollama pull qwen3.5:9b
 - **Status line**: last download, when the ratings were refreshed, books
   analysed, books that passed the filters, books hidden for a low rating,
   scores given, and the model quality from the last training.
-- Each card has **Add to send list** and five score buttons, **1 to 5**.
+- Each card has **Add to send list**, **Already read** and five score buttons,
+  **1 to 5**.
   Sending a book is never a verdict: "Add to send list" only moves the book to
   the waiting list. **Add all to send list** moves every recommended book there.
 - **To send** (`/tosend`): the waiting books in the order I added them. When
@@ -148,10 +149,34 @@ ollama pull qwen3.5:9b
   any time. Old Likes start as 4 and old Dislikes as 2, marked "not rescored"
   until I press a number. **Clear score** puts a book back where it was
   ("Reading" or the recommendations). There is no queue of books I have not seen.
+- **Already read** (`/alreadyread`): the books I dropped with the card button
+  **Already read**, newest first. Each has **Undo** (the book is a
+  recommendation again) and the five score buttons, in case I want to score it
+  from memory; that score counts like a score after reading, but giving one is
+  never required. A score that was given here stays when I press Undo.
 - **Model report** (`/report`): opens `reports/model.html`.
 - The menu shows the number of books beside each list name.
 - Books that wait in "To send" or "Reading" are left out of training until
   they get an answer.
+
+### Already read
+
+For a book I read long ago and do not want to read again, even if it is good.
+**Already read** removes the card at once and stores the state `already_read`
+(table `book_state`). It records **no score and no verdict**, so the model does not
+learn that I disliked the book.
+
+- The book is never shown in any list of recommendations again ("Recommended"
+  and "Show the rest"). The same goes for every other edition of the same book:
+  the same normalised author and title (`parsed.norm`), now and when an edition
+  is uploaded later. The rule is the database view `already_read_books`
+  (made by `src/daily.js` and `model/already_read.py`, same SQL).
+- Training never uses these books or their other editions, neither as
+  negatives nor in any other role, unless I score the book: then it is a normal
+  scored book. They are not scored again, and the reading model does not read
+  them for the daily list. Their texts are cleaned away like any other.
+- A book that already has a score, or was sent to iBooks, cannot be marked (it
+  stays where it is). A book on the waiting list can: it leaves the list.
 - **Check now**: runs the daily loop right away.
 - A yellow warning appears if update files left the listing before they were
   downloaded (the computer was off for too long).

@@ -38,7 +38,8 @@ function ensureTables(db) {
     -- Dislike (now 2) that I have not rescored yet. "answer" is the old word, kept in step with the score.
     CREATE TABLE IF NOT EXISTS answers (key TEXT PRIMARY KEY, answer TEXT NOT NULL, time TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'card',
       score INTEGER, rescored INTEGER NOT NULL DEFAULT 1);
-    -- where a book is that I picked but did not judge yet: 'to_send' (the waiting list) or 'reading' (sent to iBooks)
+    -- where a book is that I picked but did not judge yet: 'to_send' (the waiting list), 'reading' (sent to iBooks)
+    -- or 'already_read' (I read it long ago: dropped from the recommendations, no verdict)
     CREATE TABLE IF NOT EXISTS book_state (key TEXT PRIMARY KEY, state TEXT NOT NULL, time TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS stylometry (
       key TEXT NOT NULL, kind TEXT NOT NULL, text_source TEXT, bytes INTEGER, features TEXT,
@@ -65,6 +66,15 @@ function ensureTables(db) {
     key TEXT PRIMARY KEY, kind TEXT, model TEXT, version INTEGER, parts INTEGER, words INTEGER,
     ratings TEXT, person_first REAL, tones TEXT, themes TEXT, summary TEXT, seconds REAL, read_at TEXT)`);
   ratings.ensureFactsTable(db);
+  // books marked "Already read" (book_state.state = 'already_read') and every other edition of the same book:
+  // the same normalised author and title (parsed.norm), also an edition uploaded later. The same SQL is in model/already_read.py.
+  db.exec(`CREATE VIEW IF NOT EXISTS already_read_books AS
+    SELECT 'feed' AS source, key FROM book_state WHERE state = 'already_read'
+    UNION
+    SELECT p.source, p.key FROM parsed p
+    WHERE p.norm IS NOT NULL AND p.norm IN (
+      SELECT q.norm FROM book_state b JOIN parsed q ON q.source = 'feed' AND q.key = b.key
+      WHERE b.state = 'already_read' AND q.norm IS NOT NULL)`);
 }
 
 // The lowest number I liked in each series: my library plus the books I scored 4 or 5.

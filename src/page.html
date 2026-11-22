@@ -120,6 +120,7 @@
     <a class="btn" id="nav_tosend" href="/tosend">To send <span id="count_tosend"></span></a>
     <a class="btn" id="nav_reading" href="/reading">Reading <span id="count_reading"></span></a>
     <a class="btn" id="nav_scores" href="/scores">My scores <span id="count_scores"></span></a>
+    <a class="btn" id="nav_alreadyread" href="/alreadyread">Already read <span id="count_alreadyread"></span></a>
     <a class="btn" id="nav_report" href="/report">Model report</a>
   </nav>
 
@@ -133,7 +134,7 @@
       <h2>Recommended</h2>
       <button id="addAll">Add all to send list</button>
     </div>
-    <p class="hint">New books whose predicted score is in the top <input id="top" type="number" min="0.5" max="100" step="0.5"> % of all books scored so far, best first. A local reading model reads the best 30 new books a day; the others keep the cheaper score and are marked "not read by the model". Give a book your own score from 1 (bad) through 3 (average) to 5 (excellent).</p>
+    <p class="hint">New books whose predicted score is in the top <input id="top" type="number" min="0.5" max="100" step="0.5"> % of all books scored so far, best first. A local reading model reads the best 30 new books a day; the others keep the cheaper score and are marked "not read by the model". Give a book your own score from 1 (bad) through 3 (average) to 5 (excellent), or press "Already read" for a book you read long ago: it is dropped without a verdict and the model does not hold it against it.</p>
     <div id="recommended"></div>
 
     <button id="showRest"></button>
@@ -155,7 +156,8 @@
 var LISTS = {
   tosend: { title: 'To send', make: toSendRow, empty: 'The waiting list is empty. Press "Add to send list" on the recommendations page.' },
   reading: { title: 'Reading', make: readingCard, empty: 'No books here. A book comes here when you press "Read in iBooks" on the page "To send".' },
-  scores: { title: 'My scores', make: scoreCard, empty: 'No scores yet. Score a book on its card, or after reading on the page "Reading".' }
+  scores: { title: 'My scores', make: scoreCard, empty: 'No scores yet. Score a book on its card, or after reading on the page "Reading".' },
+  alreadyread: { title: 'Already read', make: alreadyReadCard, empty: 'No books here. Press "Already read" on a card of a book you read long ago and do not want to read again.' }
 };
 var view = window.location.pathname.replace(/^\/+|\/+$/g, '');
 if (!LISTS.hasOwnProperty(view)) view = 'home';
@@ -370,6 +372,7 @@ function card(b) {
   }
   var row = el('div', 'row');
   button(row, 'Add to send list', null, '/api/tosend', { key: b.key }, 'add the book to the send list');
+  button(row, 'Already read', null, '/api/alreadyread', { key: b.key }, 'mark the book as already read');
   siteLink(row, b);
   box.appendChild(row);
   scoreButtons(box, b, null, false);
@@ -457,6 +460,21 @@ function scoreCard(b) {
   box.appendChild(info);
   var row = scoreButtons(box, b, b.score || null, !!b.score);
   siteLink(row, b);
+  return box;
+}
+
+// One book on the page "Already read": a score from memory is possible, never required.
+function alreadyReadCard(b) {
+  var box = listCard(b);
+  var info = 'Marked ' + when(b.time);
+  if (b.score) info += ' · my score ' + b.score + ' (from memory)';
+  if (b.editions) info += ' · ' + b.editions + (b.editions === 1 ? ' other edition is' : ' other editions are') + ' hidden too';
+  box.appendChild(el('div', 'when', info));
+  scoreButtons(box, b, b.score || null, !!b.score);
+  var row = el('div', 'row');
+  button(row, 'Undo', null, '/api/unalreadyread', { key: b.key }, 'undo');
+  siteLink(row, b);
+  box.appendChild(row);
   return box;
 }
 
@@ -552,6 +570,7 @@ function render(s) {
 var STATUS = {
   tosend: 'Waiting books, in the order you added them. "Read in iBooks" gets the EPUB file (on the iPad choose "Open in iBooks") and moves the book to "Reading". Come back to this page for the next book.',
   reading: 'Books sent to iBooks, newest first. Give your score after reading: a score given here counts more (weight 5) than a score given from the card only (weight 2).',
+  alreadyread: 'Books you dropped with "Already read", newest first. They are never shown in the recommendations again, nor are other editions of the same book, and the model does not learn from them. You may give a score from memory (it counts like a score after reading), but you never have to. "Undo" puts the book back in the recommendations; a score you gave stays.',
   scores: 'Every book you scored or were sent, newest first. Press a number to give or change a score at any time. Old Likes start as 4 and old Dislikes as 2, marked "not rescored" until you press a number. "Clear score" puts a book back where it was.'
 };
 

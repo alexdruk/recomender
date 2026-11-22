@@ -11,6 +11,9 @@
 // Sending a book is not a verdict. A book goes:
 //   recommendations -> "To send" (the waiting list) -> "Reading" (sent to iBooks)
 //   -> "My scores" (my score from 1 to 5, which can be changed or cleared at any time).
+// A book I read long ago can be dropped with "Already read": no verdict, it is never shown
+// again (nor any other edition of the same book) and the model never learns from it
+// unless I give it a score. The page "Already read" lists them; "Undo" brings a book back.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -74,6 +77,7 @@ const LOW_AVERAGE = 3;
 // "s" is feed_scores: the books that can be shown as recommendations
 const OPEN = `s.passed = 1 AND s.score IS NOT NULL
   AND s.key NOT IN (SELECT key FROM answers) AND s.key NOT IN (SELECT key FROM book_state)
+  AND s.key NOT IN (SELECT key FROM already_read_books WHERE source = 'feed')
   AND NOT EXISTS (SELECT 1 FROM rating_facts q WHERE q.key = s.key AND q.votes >= ${LOW_VOTES} AND q.sum < ${LOW_AVERAGE} * q.votes)`;
 
 function topPercent() {
@@ -133,7 +137,8 @@ function state() {
   const answers = db.prepare("SELECT COUNT(*) AS n, SUM(kind = 'read') AS read, SUM(rescored = 0) AS old FROM answers").get();
   const lowRated = db.prepare(`SELECT COUNT(*) AS n FROM feed_scores s JOIN rating_facts r ON r.key = s.key
     WHERE s.passed = 1 AND s.score IS NOT NULL AND r.votes >= ${LOW_VOTES} AND r.sum < ${LOW_AVERAGE} * r.votes
-      AND s.key NOT IN (SELECT key FROM answers) AND s.key NOT IN (SELECT key FROM book_state)`).get().n;
+      AND s.key NOT IN (SELECT key FROM answers) AND s.key NOT IN (SELECT key FROM book_state)
+      AND s.key NOT IN (SELECT key FROM already_read_books WHERE source = 'feed')`).get().n;
   const ratingsInfo = c.getMeta(db, 'ratings_info') || {};
   const hasFiles = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'feed_files'").get();
   const lastFile = hasFiles ? db.prepare('SELECT MAX(processed_at) AS t FROM feed_files').get().t : null;
@@ -191,11 +196,14 @@ function counts_(recommended) {
   const st = db.prepare(`SELECT SUM(state = 'to_send') AS toSend, SUM(state = 'reading') AS reading
     FROM book_state WHERE key NOT IN (SELECT key FROM answers)`).get();
   const an = db.prepare('SELECT COUNT(*) AS n FROM answers').get();
-  return { home: recommended, tosend: st.toSend || 0, reading: st.reading || 0, scores: an.n };
+  const ar = db.prepare("SELECT COUNT(*) AS n FROM book_state WHERE state = 'already_read'").get();
+  return { home: recommended, tosend: st.toSend || 0, reading: st.reading || 0, scores: an.n, alreadyread: ar.n };
 }
 
 // The books of one list: "tosend" (in the order I added them), "reading"
-// (newest first), "scores" (every book I scored or was sent, newest first).
+// (newest first), "scores" (every book I scored or was sent, newest first),
+// "alreadyread" (the books I dropped as read long ago, newest first, with the score if I gave one;
+// "editions" = how many other editions of the same book are hidden with it).
 // There is no list of books I have not seen: a book gets here only after I
 // answered it or it was sent to me.
 const LISTS = {
@@ -211,6 +219,11 @@ const LISTS = {
     SELECT f.key, f.authors, f.title, f.series, f.series_no, b.time, NULL, NULL, NULL, b.time
       FROM book_state b JOIN feed_books f ON f.key = b.key WHERE b.state = 'reading' AND b.key NOT IN (SELECT key FROM answers)
     ORDER BY 6 DESC`,
+  alreadyread: `SELECT f.key, f.authors, f.title, f.series, f.series_no, b.time, a.kind, a.score, a.rescored, NULL AS sent,
+      (SELECT COUNT(*) FROM parsed q WHERE q.source = 'feed' AND q.norm = p.norm AND q.key != b.key) AS editions
+    FROM book_state b JOIN feed_books f ON f.key = b.key LEFT JOIN answers a ON a.key = b.key
+      LEFT JOIN parsed p ON p.source = 'feed' AND p.key = b.key
+    WHERE b.state = 'already_read' ORDER BY b.time DESC, b.rowid DESC`,
 };
 
 function listBooks(name) {
@@ -224,6 +237,7 @@ function listBooks(name) {
       score: r.score,
       rescored: r.rescored == null ? null : !!r.rescored,
       sent: r.sent,
+      editions: r.editions || 0,
       authors: c.jsonList(r.authors).join(', '),
       title: r.title,
       series: r.series,
@@ -254,6 +268,34 @@ function addToSend(keys) {
   return added;
 }
 
+// "Already read": the book is dropped from the recommendations. No score is recorded and nothing
+// is counted towards the retraining. The state also hides every other edition of the same book
+// (view already_read_books) and keeps the model from learning from it. A book that is in "To send"
+// is taken from there; a book that was sent, or has a score, stays where it is.
+function markAlreadyRead(key) {
+  key = String(key);
+  const state = stateOf(key);
+  if (state === 'already_read') return { marked: false };
+  if ((state && state !== 'to_send') || db.prepare('SELECT 1 FROM answers WHERE key = ?').get(key)) return { marked: false, kept: true };
+  db.prepare("INSERT OR REPLACE INTO book_state (key, state, time) VALUES (?, 'already_read', ?)").run(key, new Date().toISOString());
+  log(`book ${key} marked "already read" - dropped from the recommendations, no verdict`);
+  return { marked: true };
+}
+
+// "Undo": the book is a recommendation again (and so are its other editions). A score that was
+// given from memory stays: the book is then in "My scores". If another edition of the same book was
+// marked too, its mark goes as well, so the book really comes back.
+function undoAlreadyRead(key) {
+  key = String(key);
+  if (stateOf(key) !== 'already_read') return 0;
+  const norm = (db.prepare("SELECT norm FROM parsed WHERE source = 'feed' AND key = ?").get(key) || {}).norm;
+  const r = norm
+    ? db.prepare(`DELETE FROM book_state WHERE state = 'already_read' AND (key = ? OR key IN (SELECT key FROM parsed WHERE source = 'feed' AND norm = ?))`).run(key, norm)
+    : db.prepare("DELETE FROM book_state WHERE state = 'already_read' AND key = ?").run(key);
+  log(`book ${key} is a recommendation again (undo of "already read")`);
+  return r.changes;
+}
+
 // Counts one new or changed answer towards the next retraining.
 function countAnswer() {
   let since = (c.getMeta(db, 'answers_since_train') || 0) + 1;
@@ -268,8 +310,9 @@ function countAnswer() {
 }
 
 // Stores my score, 1 (bad) to 5 (excellent). The score remembers how it was
-// given: 'read' when the book was sent to iBooks (it is or was in "Reading"),
-// otherwise 'card' (from the card only). A score can be changed at any time.
+// given: 'read' when the book was sent to iBooks (it is or was in "Reading") or
+// when I marked it "Already read" and scored it from memory, otherwise 'card'
+// (from the card only). A score can be changed at any time.
 // Pressing the same score again changes nothing, so a book is never counted
 // twice towards the next retraining; on an old answer ("not rescored") it
 // confirms the score.
@@ -278,7 +321,7 @@ function recordScore(key, score) {
   key = String(key);
   const old = db.prepare('SELECT score, kind, rescored FROM answers WHERE key = ?').get(key);
   const state = stateOf(key);
-  const kind = state === 'reading' ? 'read' : old ? old.kind : 'card';
+  const kind = state === 'reading' || state === 'already_read' ? 'read' : old ? old.kind : 'card';
   if (old && old.score === score) {
     if (!old.rescored) db.prepare('UPDATE answers SET rescored = 1, kind = ? WHERE key = ?').run(kind, key);
     return { retrain: false, sinceTraining: c.getMeta(db, 'answers_since_train') || 0 };
@@ -289,7 +332,7 @@ function recordScore(key, score) {
   // the "reading" row stays (hidden by the score), so a cleared score puts the book back in "Reading"
   if (state === 'to_send') db.prepare('DELETE FROM book_state WHERE key = ?').run(key);
   const r = countAnswer();
-  log(`score ${score} for book ${key} (${kind === 'read' ? 'after reading' : 'from the card'}${old ? ', was ' + old.score : ''})${r.retrain ? ' - retraining the model' : ''}`);
+  log(`score ${score} for book ${key} (${state === 'already_read' ? 'from memory, already read' : kind === 'read' ? 'after reading' : 'from the card'}${old ? ', was ' + old.score : ''})${r.retrain ? ' - retraining the model' : ''}`);
   return r;
 }
 
@@ -311,7 +354,7 @@ function clearAnswer(key) {
 // recommendations) to "Reading". A book that has an answer stays where it is.
 function markReading(key) {
   key = String(key);
-  if (db.prepare('SELECT 1 FROM answers WHERE key = ?').get(key) || stateOf(key) === 'reading') return;
+  if (db.prepare('SELECT 1 FROM answers WHERE key = ?').get(key) || ['reading', 'already_read'].includes(stateOf(key))) return;
   db.prepare('INSERT OR REPLACE INTO book_state (key, state, time) VALUES (?, ?, ?)').run(key, 'reading', new Date().toISOString());
   log(`book ${key} sent to iBooks - now in "Reading"`);
 }
@@ -498,6 +541,21 @@ app.post('/api/unsend', (req, res) => {
   const r = db.prepare("DELETE FROM book_state WHERE key = ? AND state = 'to_send'").run(String(key));
   if (r.changes) log(`book ${key} removed from the send list`);
   res.json({ ok: true, removed: r.changes });
+});
+
+// "Already read" on a card: the book is dropped, no verdict
+app.post('/api/alreadyread', (req, res) => {
+  const { key } = req.body || {};
+  if (!(typeof key === 'string' || typeof key === 'number') || !knownBook(key)) return res.status(400).json({ error: 'unknown book' });
+  const r = markAlreadyRead(key);
+  if (r.kept) return res.status(409).json({ error: 'this book has a score or was sent to iBooks, so it stays where it is' });
+  res.json({ ok: true, ...r });
+});
+
+// "Undo" on the page "Already read": the book goes back to the recommendations
+app.post('/api/unalreadyread', (req, res) => {
+  const { key } = req.body || {};
+  res.json({ ok: true, removed: undoAlreadyRead(key) });
 });
 
 // /epub/<id> gets the EPUB (from the cache or the mirror), moves the book to

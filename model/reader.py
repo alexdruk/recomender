@@ -41,6 +41,9 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import already_read  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 DATA = ROOT / CONFIG.get("dataDir", "data")
@@ -428,6 +431,7 @@ def connect():
 
 
 def ensure_tables(db):
+    already_read.ensure_view(db)
     db.execute("""CREATE TABLE IF NOT EXISTS reading_parts (
         key TEXT NOT NULL, run TEXT NOT NULL, part INTEGER NOT NULL, parts INTEGER NOT NULL, words INTEGER,
         model TEXT, version INTEGER, result TEXT, seconds REAL, tokens_in INTEGER, tokens_out INTEGER, retries INTEGER, read_at TEXT,
@@ -533,13 +537,13 @@ def library_books(db):
 
 def scored_books(db):
     rows = db.execute("SELECT key FROM answers WHERE score BETWEEN 1 AND 5 ORDER BY key").fetchall()
-    rows += db.execute("SELECT key FROM book_state WHERE key NOT IN (SELECT key FROM answers) ORDER BY key").fetchall()  # sent to me, a score will come
+    rows += db.execute("SELECT key FROM book_state WHERE state != 'already_read' AND key NOT IN (SELECT key FROM answers) ORDER BY key").fetchall()  # sent to me, a score will come
     return [("feed", r["key"]) for r in rows if (TEXT_DIRS["feed"] / f"{r['key']}.txt").exists()]
 
 
 def background_books(db):
     """Feed books that the scoring model uses as background, with a text on disk, in a random order that never changes."""
-    busy = {r["key"] for r in db.execute("SELECT key FROM answers UNION SELECT key FROM book_state")}
+    busy = {r["key"] for r in db.execute("SELECT key FROM answers UNION SELECT key FROM book_state")} | already_read.keys(db, "feed")
     liked = {r["key"] for r in db.execute("SELECT key FROM books")}
     keys = [r["key"] for r in db.execute("""SELECT f.key FROM feed_books f JOIN feed_scores s ON s.key = f.key
         WHERE f.parse_status != 'failed' AND NOT (s.passed = 0 AND s.reason LIKE 'not fiction%') ORDER BY f.key""")
@@ -811,6 +815,7 @@ def cmd_top(db, args):
         col = "cheap_score" if db.execute("SELECT 1 FROM pragma_table_info('feed_scores') WHERE name = 'cheap_score'").fetchone() else "score"
         rows = db.execute(f"""SELECT s.key FROM feed_scores s WHERE s.passed = 1 AND s.{col} IS NOT NULL
             AND s.key NOT IN (SELECT key FROM answers) AND s.key NOT IN (SELECT key FROM book_state)
+            AND s.key NOT IN (SELECT key FROM already_read_books WHERE source = 'feed')
             AND s.key NOT IN (SELECT key FROM readings WHERE model = ? AND version = ?)
             ORDER BY s.{col} DESC""", (args.model, VERSION)).fetchall()
         keys = [r["key"] for r in rows if (TEXT_DIRS["feed"] / f"{r['key']}.txt").exists()][:room]

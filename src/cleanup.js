@@ -50,7 +50,7 @@ function oldFeedTexts(db, cfg, now) {
   const rows = db.prepare(`SELECT s.key, s.passed FROM feed_scores s
     WHERE s.added_at < ?
       AND s.key NOT IN (SELECT key FROM answers)
-      AND s.key NOT IN (SELECT key FROM book_state)
+      AND s.key NOT IN (SELECT key FROM book_state WHERE state != 'already_read')
       AND NOT (s.passed = 1 AND s.score IS NOT NULL AND s.percentile <= ?)`).all(before, topPercent);
   const longRun = ['running'].includes((c.getMeta(db, 'reading_progress') || {}).state);
   const out = [];

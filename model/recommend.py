@@ -73,6 +73,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from baseline import author_groups, jlist, norm_author  # noqa: E402
 from fingerprints import PCA_DIMS, rank_metrics  # noqa: E402
 import embed as emb  # noqa: E402
+import already_read  # noqa: E402
 import reader  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -146,6 +147,7 @@ def connect():
         db.execute("ALTER TABLE answers ADD COLUMN rescored INTEGER NOT NULL DEFAULT 1")
         db.execute("UPDATE answers SET score = CASE answer WHEN 'like' THEN 4 ELSE 2 END, rescored = 0 WHERE score IS NULL")
     db.execute("""CREATE TABLE IF NOT EXISTS book_state (key TEXT PRIMARY KEY, state TEXT NOT NULL, time TEXT NOT NULL)""")
+    already_read.ensure_view(db)
     db.execute("""CREATE TABLE IF NOT EXISTS feed_scores (
         key TEXT PRIMARY KEY, added_at TEXT, passed INTEGER, reason TEXT, series_note TEXT,
         score REAL, percentile REAL, closest TEXT, scored_at TEXT)""")
@@ -281,7 +283,9 @@ def training_books(db, loader):
     never = {r["key"] for r in db.execute("SELECT key FROM labels WHERE label = 'never' AND status IS NULL")}
     want = {r["key"] for r in db.execute("SELECT key FROM labels WHERE label = 'want' AND status IS NULL")}
     scores = {r["key"]: (int(r["score"]), r["kind"]) for r in db.execute("SELECT key, score, kind FROM answers WHERE score BETWEEN 1 AND 5")}
-    picked = {r["key"] for r in db.execute("SELECT key FROM book_state")}  # waiting in "To send" or "Reading"
+    picked = {r["key"] for r in db.execute("SELECT key FROM book_state")}  # waiting in "To send" or "Reading", or marked "Already read"
+    # "Already read": the book and its other editions never teach the model anything (unless I scored the book)
+    same_book = {"feed": already_read.keys(db, "feed"), "matched": already_read.keys(db, "matched"), "rated": already_read.keys(db, "rated")}
     # feed books that the genre codes or the text check call non-fiction are not background
     not_fiction = {r["key"] for r in db.execute("SELECT key FROM feed_scores WHERE passed = 0 AND reason LIKE 'not fiction%'")}
     books, seen = [], set()
@@ -290,6 +294,8 @@ def training_books(db, loader):
         for r in rows:
             key = r["key"]
             if key in seen or (only is not None and key not in only):
+                continue
+            if key not in scores and key in same_book.get(kind, ()):
                 continue
             if key not in scores and (key in want or key in picked or key in not_fiction):
                 continue  # no verdict yet (I want to read it, or it waits), or it is not fiction
@@ -806,7 +812,9 @@ def score(db, loader=None, everything=False):
     where = "" if everything else ("AND (s.score IS NULL OR (s.added_at >= ? AND s.key NOT IN (SELECT key FROM answers) "
                                    "AND s.key NOT IN (SELECT key FROM book_state)) "
                                    "OR s.key IN (SELECT key FROM readings WHERE read_at > COALESCE(s.scored_at, '')))")
-    sql = f"SELECT f.key, f.authors, f.title, f.genres, f.words, f.is_translation FROM feed_scores s JOIN feed_books f ON f.key = s.key WHERE s.passed = 1 {where}"
+    # books marked "Already read", and their other editions, are not scored again
+    sql = (f"SELECT f.key, f.authors, f.title, f.genres, f.words, f.is_translation FROM feed_scores s JOIN feed_books f ON f.key = s.key "
+           f"WHERE s.passed = 1 AND s.key NOT IN (SELECT key FROM already_read_books WHERE source = 'feed') {where}")
     rows = db.execute(sql, () if everything else (since,)).fetchall()
     if made or loader is None:
         loader = Loader(db)  # reads the stylometry of the new books
