@@ -9,6 +9,9 @@ The model predicts MY SCORE for a book, from 1 (bad) to 5 (excellent).
     my kept library books        count as 5, weight 1
     books I scored on the page   count as their score; weight 5 when the score was given
                                  after reading, weight 2 when it was given from the card only
+    books I added by link        (page "My scores", books that were never recommended) count as
+                                 their score, weight 5 like a score after reading; used once the
+                                 book is downloaded and read (manual_books.state = 'ready')
     "would never read" answers   (the old labelling page) count as 1, weight 2
     background books             count as 2, with the low weight 0.3: random catalog books,
                                  catalog books with ratings like my library books, and feed
@@ -88,7 +91,8 @@ FOLDS = 5
 REPEATS = 4
 SEED = 20261115
 CLOSEST = 3
-VEC_SET = {"liked": "liked_fb2", "matched": "matched", "feed": "feed", "rated": "rated"}
+VEC_SET = {"liked": "liked_fb2", "matched": "matched", "feed": "feed", "rated": "rated", "manual": "manual"}
+STYL_KIND = {"liked": "liked", "manual": "manual"}  # the kind in the table "stylometry"; every other book is "unlabeled"
 
 # the target and the weights
 T_LIBRARY, T_BACKGROUND, T_NEVER = 5.0, 2.0, 1.0
@@ -146,6 +150,8 @@ def connect():
         db.execute("ALTER TABLE answers ADD COLUMN score INTEGER")
         db.execute("ALTER TABLE answers ADD COLUMN rescored INTEGER NOT NULL DEFAULT 1")
         db.execute("UPDATE answers SET score = CASE answer WHEN 'like' THEN 4 ELSE 2 END, rescored = 0 WHERE score IS NULL")
+    if "source" not in {r["name"] for r in db.execute("PRAGMA table_info(answers)")}:  # the same change as in src/daily.js
+        db.execute("ALTER TABLE answers ADD COLUMN source TEXT NOT NULL DEFAULT 'page'")
     db.execute("""CREATE TABLE IF NOT EXISTS book_state (key TEXT PRIMARY KEY, state TEXT NOT NULL, time TEXT NOT NULL)""")
     already_read.ensure_view(db)
     db.execute("""CREATE TABLE IF NOT EXISTS feed_scores (
@@ -208,7 +214,7 @@ class Loader:
         self.daily = {r["key"] for r in db.execute("SELECT key FROM readings WHERE kind = 'daily'")}
 
     def book(self, kind, r):
-        """kind: liked / matched / feed / rated. r: key, authors, title, genres, words, is_translation."""
+        """kind: liked / matched / feed / rated / manual. r: key, authors, title, genres, words, is_translation."""
         key = r["key"]
         vec = mean_vector("emb", VEC_SET[kind], key)
         opening = mean_vector("emb-open", VEC_SET[kind], key)
@@ -224,7 +230,7 @@ class Loader:
             "key": key, "kind": kind, "title": r["title"] or "", "author_names": ", ".join(names),
             "authors": [f"n:{norm_author(n)}" for n in names] or [f"solo:{kind}:{key}"],
             "groups": groups, "words": r["words"] or 0, "translated": int(r["is_translation"] or 0),
-            "vec": vec, "open": opening, "styl": self.styl.get(("liked" if kind == "liked" else "unlabeled", key)),
+            "vec": vec, "open": opening, "styl": self.styl.get((STYL_KIND.get(kind, "unlabeled"), key)),
             "facts": self.facts.get(key, [0.0] * len(FACT_COLS)),
             "L": self.read.get(key),
             "y": T_BACKGROUND, "w": W_BACKGROUND, "role": "background",
@@ -278,11 +284,14 @@ LIKED_SQL = """SELECT b.key, b.authors, b.title, p.genres, p.words, p.is_transla
       AND COALESCE(b.is_collection, 0) = 0 AND b.is_fiction = 1"""
 
 
+MANUAL_SQL = f"SELECT {COLS} FROM manual_books WHERE state = 'ready' AND place != 'library' AND parse_status = 'ok'"
+
+
 def training_books(db, loader):
     """Every book the model learns from, with its target (y), weight (w) and role."""
     never = {r["key"] for r in db.execute("SELECT key FROM labels WHERE label = 'never' AND status IS NULL")}
     want = {r["key"] for r in db.execute("SELECT key FROM labels WHERE label = 'want' AND status IS NULL")}
-    scores = {r["key"]: (int(r["score"]), r["kind"]) for r in db.execute("SELECT key, score, kind FROM answers WHERE score BETWEEN 1 AND 5")}
+    scores = {r["key"]: (int(r["score"]), r["kind"], r["source"]) for r in db.execute("SELECT key, score, kind, source FROM answers WHERE score BETWEEN 1 AND 5")}
     picked = {r["key"] for r in db.execute("SELECT key FROM book_state")}  # waiting in "To send" or "Reading", or marked "Already read"
     # "Already read": the book and its other editions never teach the model anything (unless I scored the book)
     same_book = {"feed": already_read.keys(db, "feed"), "matched": already_read.keys(db, "matched"), "rated": already_read.keys(db, "rated")}
@@ -304,8 +313,8 @@ def training_books(db, loader):
                 continue
             seen.add(key)
             if key in scores:
-                s, how = scores[key]
-                b.update(y=float(s), w=W_READ if how == "read" else W_CARD, role="scored", score=s, read=how == "read")
+                s, how, source = scores[key]
+                b.update(y=float(s), w=W_READ if how == "read" else W_CARD, role="scored", score=s, read=how == "read", manual=source == "manual")
             elif kind == "liked":
                 b.update(y=T_LIBRARY, w=W_LIBRARY, role="library")
             elif key in never:
@@ -314,6 +323,8 @@ def training_books(db, loader):
 
     # liked books: genres, length and "translated" from the downloaded FB2 file, like every other book
     add("liked", db.execute(LIKED_SQL))
+    # books I added by link and scored, once they are downloaded and read: their own text, vectors and style
+    add("manual", db.execute(MANUAL_SQL), only=set(scores))
     add("feed", db.execute(f"SELECT {COLS} FROM feed_books WHERE parse_status != 'failed'"))
     add("matched", db.execute(f"SELECT {COLS} FROM unlabeled_books WHERE store = 'matched'"))
     # catalog books chosen to have ratings like my library books: without them the model
@@ -596,6 +607,7 @@ def train(db):
         "auc_by_kind": {k: {"seen": quality[f"{k}:cheap"]["seen"]["auc"], "hidden": quality[f"{k}:cheap"]["hidden"]["auc"]} for k in KINDS},
         "books": n, "library": roles.count("library"), "scored": len(scored),
         "scored_read": sum(1 for i in scored if books[i]["read"]), "scored_card": sum(1 for i in scored if not books[i]["read"]),
+        "scored_manual": sum(1 for i in scored if books[i].get("manual")), "scored_page": sum(1 for i in scored if not books[i].get("manual")),
         "scores_by_value": {str(v): int((my == v).sum()) for v in range(1, 6)},
         "never": roles.count("never"), "background": roles.count("background"),
         "background_matched": sum(1 for b in books if b["role"] == "background" and b["kind"] == "matched"),
@@ -632,7 +644,7 @@ def train(db):
         "groups": {g: [n for b in GROUPS[g] for n in names[b]] for g in GROUPS},
         "effects": effects(prep, full, raw, names, ALL_BLOCKS) if with_reading else effects(prep, model, raw, names, CHEAP_BLOCKS),
         "books": [{"role": b["role"], "kind": b["kind"], "seen": round(float(oof_seen[i]), 3), "hidden": round(float(oof_hidden[i]), 3),
-                   "score": b.get("score"), "read": b.get("read"), "votes": int(b["facts"][0]),
+                   "score": b.get("score"), "read": b.get("read"), "manual": bool(b.get("manual")), "votes": int(b["facts"][0]),
                    "title": b["title"] if b["role"] == "scored" else None, "authors": b["author_names"] if b["role"] == "scored" else None}
                   for i, b in enumerate(books)],
         "fiction_check": get_meta(db, "fiction_check"),
@@ -645,7 +657,8 @@ def train(db):
     scored_n = score(db, loader=loader, everything=True)
 
     print(f"Trained on {n} books: {info['library']} library books (count as 5), {info['scored']} books I scored "
-          f"({info['scored_read']} after reading, {info['scored_card']} from the card), {info['never']} \"would never read\" (count as 1), "
+          f"({info['scored_read']} after reading, {info['scored_card']} from the card; {info['scored_manual']} added by link, "
+          f"{info['scored_page']} from the recommendations), {info['never']} \"would never read\" (count as 1), "
           f"{info['background']} background books (count as 2, weight {W_BACKGROUND}: {info['background_matched']} random catalog, "
           f"{info['background_rated']} catalog with ratings like my library, {info['background_feed']} feed).")
     for k in KINDS:
@@ -833,10 +846,13 @@ def score(db, loader=None, everything=False):
             final = np.where(was_read, predict(saved, raw, keys, "full", ALL_BLOCKS), cheap)
             why = reasons(saved, raw, keys, was_read)
             n_full = int(was_read.sum())
-        # the liked books closest by text: my library plus the books I scored 4 or 5
+        # the liked books closest by text: my library plus the books I scored 4 or 5 (also the ones added by link)
         liked = [b for b in (loader.book("liked", r) for r in db.execute(LIKED_SQL)) if b]
+        liked += [b for b in (loader.book("manual", r) for r in db.execute(
+            MANUAL_SQL + " AND key IN (SELECT key FROM answers WHERE score >= 4)")) if b]
+        have = {b["key"] for b in liked}
         liked += [b for b in (loader.book("feed", r) for r in db.execute(
-            f"SELECT {COLS} FROM feed_books WHERE key IN (SELECT key FROM answers WHERE score >= 4)")) if b]
+            f"SELECT {COLS} FROM feed_books WHERE key IN (SELECT key FROM answers WHERE score >= 4)")) if b and b["key"] not in have]
         L = np.vstack([b["vec"] for b in liked])
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         for b, s, c, y in zip(books, final, cheap, why):

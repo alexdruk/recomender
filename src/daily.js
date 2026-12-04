@@ -66,16 +66,39 @@ function ensureTables(db) {
     key TEXT PRIMARY KEY, kind TEXT, model TEXT, version INTEGER, parts INTEGER, words INTEGER,
     ratings TEXT, person_first REAL, tones TEXT, themes TEXT, summary TEXT, seconds REAL, read_at TEXT)`);
   ratings.ensureFactsTable(db);
-  // books marked "Already read" (book_state.state = 'already_read') and every other edition of the same book:
-  // the same normalised author and title (parsed.norm), also an edition uploaded later. The same SQL is in model/already_read.py.
-  db.exec(`CREATE VIEW IF NOT EXISTS already_read_books AS
-    SELECT 'feed' AS source, key FROM book_state WHERE state = 'already_read'
-    UNION
-    SELECT p.source, p.key FROM parsed p
-    WHERE p.norm IS NOT NULL AND p.norm IN (
-      SELECT q.norm FROM book_state b JOIN parsed q ON q.source = 'feed' AND q.key = b.key
-      WHERE b.state = 'already_read' AND q.norm IS NOT NULL)`);
+  // answers.source: 'page' = a score given to a book of the recommendations, 'manual' = a book I added by link
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('answers') WHERE name = 'source'").get()) {
+    db.exec("ALTER TABLE answers ADD COLUMN source TEXT NOT NULL DEFAULT 'page'");
+  }
+  // books I added by link on the page "My scores" (src/manual.js). key = the Flibusta book id.
+  // place: 'library', 'feed' (a book of the daily updates) or 'new'. state: waiting, downloading, reading, ready, failed.
+  // The same SQL is in model/already_read.py.
+  db.exec(MANUAL_TABLE_SQL);
+  // books never to be shown again, and every other edition of them (the same normalised author and
+  // title, parsed.norm), also an edition uploaded later: the books marked "Already read"
+  // (book_state.state = 'already_read') and the books I added by link (manual_books).
+  // The name stays from the time it held the "Already read" books only. The same SQL is in model/already_read.py.
+  const view = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'already_read_books'").get();
+  if (view && !view.sql.includes('manual_books')) db.exec('DROP VIEW already_read_books');
+  db.exec(HIDDEN_VIEW_SQL);
 }
+
+const MANUAL_TABLE_SQL = `CREATE TABLE IF NOT EXISTS manual_books (
+  key TEXT PRIMARY KEY, added_at TEXT NOT NULL, place TEXT, state TEXT NOT NULL, error TEXT, note TEXT,
+  authors TEXT, title TEXT, series TEXT, series_no TEXT, year INTEGER, genres TEXT, lang TEXT, translators TEXT,
+  words INTEGER, chars INTEGER, is_translation INTEGER, annotation TEXT, norm TEXT, parse_status TEXT, updated_at TEXT)`;
+
+const HIDDEN_VIEW_SQL = `CREATE VIEW IF NOT EXISTS already_read_books AS
+  SELECT 'feed' AS source, key FROM book_state WHERE state = 'already_read'
+  UNION
+  SELECT 'feed' AS source, key FROM manual_books
+  UNION
+  SELECT p.source, p.key FROM parsed p
+  WHERE p.norm IS NOT NULL AND p.norm IN (
+    SELECT q.norm FROM book_state b JOIN parsed q ON q.source = 'feed' AND q.key = b.key
+    WHERE b.state = 'already_read' AND q.norm IS NOT NULL
+    UNION
+    SELECT norm FROM manual_books WHERE norm IS NOT NULL)`;
 
 // The lowest number I liked in each series: my library plus the books I scored 4 or 5.
 function likedSeries(db) {
@@ -83,7 +106,8 @@ function likedSeries(db) {
   const rows = db.prepare(`
     SELECT series, series_no FROM books WHERE series IS NOT NULL
     UNION ALL SELECT series, series_no FROM parsed WHERE source = 'liked_fb2' AND series IS NOT NULL
-    UNION ALL SELECT f.series, f.series_no FROM feed_books f JOIN answers a ON a.key = f.key AND a.score >= 4 WHERE f.series IS NOT NULL`).all();
+    UNION ALL SELECT f.series, f.series_no FROM feed_books f JOIN answers a ON a.key = f.key AND a.score >= 4 WHERE f.series IS NOT NULL
+    UNION ALL SELECT m.series, m.series_no FROM manual_books m JOIN answers a ON a.key = m.key AND a.score >= 4 WHERE m.series IS NOT NULL`).all();
   for (const r of rows) {
     const name = c.normaliseText(r.series);
     const no = Number(r.series_no);
@@ -227,4 +251,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { main, filterBooks, ensureTables };
+module.exports = { main, filterBooks, ensureTables, MANUAL_TABLE_SQL, HIDDEN_VIEW_SQL };

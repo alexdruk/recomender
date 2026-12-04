@@ -43,7 +43,7 @@ A personal, fully local book recommender for the Flibusta daily updates.
 
 - Target: my kept library books count as 5; a scored book counts as its score
   (weight 5 when scored after reading, weight 2 when scored from the card
-  only); background books count as 2 with the low weight 0.3; my old "would
+  only; a book added by link counts like a score after reading); background books count as 2 with the low weight 0.3; my old "would
   never read" answers count as 1.
 - In training the book's own rating is hidden for a random half of the books,
   so the model learns to score both rated and unrated books.
@@ -149,6 +149,7 @@ ollama pull qwen3.5:9b
   any time. Old Likes start as 4 and old Dislikes as 2, marked "not rescored"
   until I press a number. **Clear score** puts a book back where it was
   ("Reading" or the recommendations). There is no queue of books I have not seen.
+  At the top: **Add books by link** (see below).
 - **Already read** (`/alreadyread`): the books I dropped with the card button
   **Already read**, newest first. Each has **Undo** (the book is a
   recommendation again) and the five score buttons, in case I want to score it
@@ -158,6 +159,43 @@ ollama pull qwen3.5:9b
 - The menu shows the number of books beside each list name.
 - Books that wait in "To send" or "Reading" are left out of training until
   they get an answer.
+
+### Add books by link
+
+For books that were never in "Recommended". At the top of **My scores**:
+paste Flibusta links, one per line, and press **Find**. Accepted:
+`https://flibusta.is/b/123`, `https://flibusta.site/b/123`, the same with
+`/read`, `/fb2`, `/epub` or `/download` after the number, `http` instead of
+`https`, or a bare number. Empty lines are skipped; a line without a book
+number gets a message. **Clear** empties the box and the table.
+
+- The table has one row per book: author, title, series and number, year, and
+  the five score buttons. The details come from my own tables when the book is
+  there, otherwise from the catalog; when the catalog does not know the book,
+  its FB2 file is downloaded first and the details are read from it.
+- A row says when the book is already in my library, already scored, or in
+  another list, and shows the current score. A new score replaces the old one.
+- A score is saved as soon as I press it (table `answers`, `source = 'manual'`,
+  `kind = 'read'`): it counts like a score after reading. A 5 does not add the
+  book to my library files.
+- Then, in the background and one book at a time (`src/manual.js`): the FB2
+  file is downloaded through the polite queue (second mirror if the first
+  fails, kept in `data/fb2/`), parsed, its text saved to `data/manual/text/`,
+  its style measured and its reader ratings looked up. A book of the daily
+  updates whose text is still on disk is not downloaded again. Then the job
+  `model/manual.py` makes its embeddings (`data/emb/manual/`) and lets the
+  reading model read it. Its row shows **waiting**, **downloading**,
+  **reading**, **ready**, or the error in plain words with **Retry**. A failed
+  book keeps its score. A book of my library is ready at once. The books are
+  stored in the table `manual_books`.
+- These books, and every other edition of them (same normalised author and
+  title), are never recommended. They are in the view `already_read_books`
+  together with the "Already read" books.
+- Their scores count toward "retrain after every 10 new scores", but the
+  retraining waits until every scored book added by link is **ready** (a
+  failed book does not hold it up; it is left out until **Retry** works).
+  The model report shows how many scores were given by link and how many to
+  books from the recommendations.
 
 ### Already read
 
@@ -234,6 +272,7 @@ books must be read again (`npm run read-all`).
 - `model/recommend.py` training and scoring, `model/fiction_check.py` the text
   check against non-fiction, `model/report.py` the model report,
   `model/embed.py` embeddings.
+- `src/manual.js` and `model/manual.py` the books added by link (table `manual_books`).
 - `model/reader.py` the reading model (tables `reading_parts` and `readings`),
   `model/portrait.py` the portrait of my taste.
 - `data/` (not in git): the database `books.db`, texts, vectors, the model, the log.

@@ -5,7 +5,8 @@
 //   2. texts of feed books older than 14 days that are in no list
 //   3. cached EPUB files older than 30 days
 //
-// Never touched: texts of liked books, vectors, the model, answers, config.
+// Never touched: texts of liked books, texts of books added by link (data/manual/text),
+// vectors, the model, answers, config.
 //
 //   node src/cleanup.js --dry-run     only say what would be deleted
 //

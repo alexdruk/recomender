@@ -14,6 +14,9 @@
 // A book I read long ago can be dropped with "Already read": no verdict, it is never shown
 // again (nor any other edition of the same book) and the model never learns from it
 // unless I give it a score. The page "Already read" lists them; "Undo" brings a book back.
+// On the page "My scores" I can also add books by link, books that were never recommended
+// (src/manual.js): they are downloaded and read in the background, and their scores count
+// like scores given after reading.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -24,6 +27,7 @@ const c = require('./common');
 const net = require('./net');
 const { ensureTables } = require('./daily');
 const { FALLBACK_AVERAGE } = require('./ratings');
+const manualBooks = require('./manual');
 
 const cfg = c.loadConfig();
 net.setPause(cfg.pauseSeconds);
@@ -39,6 +43,7 @@ const log = (msg) => console.log(`[${new Date().toISOString()}] ${msg}`);
 const JOBS = {
   daily: { what: 'Checking for new books', cmd: process.execPath, args: [path.join(__dirname, 'daily.js')] },
   train: { what: 'Retraining the model', cmd: cfg.python, args: [path.join(cfg.root, 'model', 'recommend.py'), 'train'] },
+  manual: { what: 'Reading the books added by link', cmd: cfg.python, args: [path.join(cfg.root, 'model', 'manual.py')] },
 };
 const queue = [];
 let running = null;
@@ -62,10 +67,52 @@ function next() {
     if (running !== name) return;
     running = null;
     log(`${job.what}: ${note}`);
+    afterJob(name);
     next();
   };
   child.on('error', (e) => done('could not start: ' + e.message));
   child.on('exit', (code) => done(code === 0 ? 'finished' : `stopped with an error (code ${code})`));
+}
+
+// ---------------------------------------------------------------- books added by link
+
+const manual = manualBooks.create({
+  db,
+  cfg,
+  log,
+  // a book is downloaded and parsed: the Python job makes its embeddings and lets the reading model read it
+  onReadyToRead: () => enqueue('manual'),
+  onChange: () => trainIfWaiting(),
+});
+
+let manualRetry = null;
+function afterJob(name) {
+  // the reading model was busy with the long run: look again in 10 minutes
+  if (name === 'manual' && db.prepare("SELECT 1 FROM manual_books WHERE state = 'reading'").get() && !manualRetry) {
+    manualRetry = setTimeout(() => {
+      manualRetry = null;
+      if (db.prepare("SELECT 1 FROM manual_books WHERE state = 'reading'").get()) enqueue('manual');
+    }, 10 * 60000);
+  }
+  trainIfWaiting();
+}
+
+// The retraining waits while books added by link are still being downloaded or read, so their
+// scores are in it. A book that failed does not hold it up (it is left out until "Retry" works).
+function requestTrain() {
+  if (manual.pending()) {
+    if (!c.getMeta(db, 'train_waiting')) log('Retraining waits until the books added by link are read.');
+    c.setMeta(db, 'train_waiting', true);
+    return;
+  }
+  enqueue('train');
+}
+
+function trainIfWaiting() {
+  if (c.getMeta(db, 'train_waiting') && !manual.pending()) {
+    c.setMeta(db, 'train_waiting', false);
+    enqueue('train');
+  }
 }
 
 // ---------------------------------------------------------------- what the page shows
@@ -162,6 +209,8 @@ function state() {
       ratingsAt: ratingsInfo.refreshed_at || null,
       ratingsAverage: ratingsInfo.average || FALLBACK_AVERAGE,
       sinceTraining: c.getMeta(db, 'answers_since_train') || 0,
+      trainWaiting: !!c.getMeta(db, 'train_waiting'),
+      manualPending: manual.pending(),
       model: c.getMeta(db, 'model_info') || null,
       reader: readerStatus(),
     },
@@ -213,11 +262,16 @@ const LISTS = {
   reading: `SELECT f.key, f.authors, f.title, f.series, f.series_no, b.time, NULL AS kind, NULL AS score, NULL AS rescored, b.time AS sent
     FROM book_state b JOIN feed_books f ON f.key = b.key
     WHERE b.state = 'reading' AND b.key NOT IN (SELECT key FROM answers) ORDER BY b.time DESC, b.rowid DESC`,
-  scores: `SELECT f.key, f.authors, f.title, f.series, f.series_no, a.time, a.kind, a.score, a.rescored, b.time AS sent
+  scores: `SELECT f.key, f.authors, f.title, f.series, f.series_no, a.time, a.kind, a.score, a.rescored, b.time AS sent,
+        a.source, m.state AS m_state, m.error AS m_error, m.note AS m_note
       FROM answers a JOIN feed_books f ON f.key = a.key LEFT JOIN book_state b ON b.key = a.key AND b.state = 'reading'
+        LEFT JOIN manual_books m ON m.key = a.key
     UNION ALL
-    SELECT f.key, f.authors, f.title, f.series, f.series_no, b.time, NULL, NULL, NULL, b.time
+    SELECT f.key, f.authors, f.title, f.series, f.series_no, b.time, NULL, NULL, NULL, b.time, NULL, NULL, NULL, NULL
       FROM book_state b JOIN feed_books f ON f.key = b.key WHERE b.state = 'reading' AND b.key NOT IN (SELECT key FROM answers)
+    UNION ALL
+    SELECT m.key, m.authors, m.title, m.series, m.series_no, a.time, a.kind, a.score, a.rescored, NULL, a.source, m.state, m.error, m.note
+      FROM answers a JOIN manual_books m ON m.key = a.key WHERE a.key NOT IN (SELECT key FROM feed_books)
     ORDER BY 6 DESC`,
   alreadyread: `SELECT f.key, f.authors, f.title, f.series, f.series_no, b.time, a.kind, a.score, a.rescored, NULL AS sent,
       (SELECT COUNT(*) FROM parsed q WHERE q.source = 'feed' AND q.norm = p.norm AND q.key != b.key) AS editions
@@ -238,6 +292,7 @@ function listBooks(name) {
       rescored: r.rescored == null ? null : !!r.rescored,
       sent: r.sent,
       editions: r.editions || 0,
+      manual: r.source === 'manual' ? { state: r.m_state, error: r.m_error, note: r.m_note } : null,
       authors: c.jsonList(r.authors).join(', '),
       title: r.title,
       series: r.series,
@@ -249,6 +304,8 @@ function listBooks(name) {
 }
 
 const knownBook = (key) => db.prepare('SELECT 1 FROM feed_books WHERE key = ?').get(String(key));
+// a book that can take a score: a book of the daily updates, or a book added by link
+const scorable = (key) => knownBook(key) || manual.isManual(String(key));
 const stateOf = (key) => (db.prepare('SELECT state FROM book_state WHERE key = ?').get(String(key)) || {}).state || null;
 
 // Puts books on the waiting list, in the order given. No verdict is recorded.
@@ -303,7 +360,7 @@ function countAnswer() {
   if (since >= cfg.retrainEveryAnswers) {
     since = 0;
     retrain = true;
-    enqueue('train');
+    requestTrain();
   }
   c.setMeta(db, 'answers_since_train', since);
   return { retrain, sinceTraining: since };
@@ -317,32 +374,44 @@ function countAnswer() {
 // twice towards the next retraining; on an old answer ("not rescored") it
 // confirms the score.
 const WORD = { 1: 'dislike', 2: 'dislike', 3: 'average', 4: 'like', 5: 'like' };
+// A book added by link (manual_books) is scored like a book after reading: kind 'read', source 'manual'.
 function recordScore(key, score) {
   key = String(key);
-  const old = db.prepare('SELECT score, kind, rescored FROM answers WHERE key = ?').get(key);
+  const old = db.prepare('SELECT score, kind, rescored, source FROM answers WHERE key = ?').get(key);
   const state = stateOf(key);
-  const kind = state === 'reading' || state === 'already_read' ? 'read' : old ? old.kind : 'card';
+  const byLink = manual.isManual(key);
+  const kind = byLink || state === 'reading' || state === 'already_read' ? 'read' : old ? old.kind : 'card';
+  const source = byLink ? 'manual' : 'page';
   if (old && old.score === score) {
-    if (!old.rescored) db.prepare('UPDATE answers SET rescored = 1, kind = ? WHERE key = ?').run(kind, key);
+    if (!old.rescored || old.kind !== kind || old.source !== source) {
+      db.prepare('UPDATE answers SET rescored = 1, kind = ?, source = ? WHERE key = ?').run(kind, source, key);
+    }
     return { retrain: false, sinceTraining: c.getMeta(db, 'answers_since_train') || 0 };
   }
-  db.prepare(`INSERT INTO answers (key, answer, time, kind, score, rescored) VALUES (?, ?, ?, ?, ?, 1)
-    ON CONFLICT (key) DO UPDATE SET answer = excluded.answer, time = excluded.time, kind = excluded.kind, score = excluded.score, rescored = 1`)
-    .run(key, WORD[score], new Date().toISOString(), kind, score);
+  db.prepare(`INSERT INTO answers (key, answer, time, kind, score, rescored, source) VALUES (?, ?, ?, ?, ?, 1, ?)
+    ON CONFLICT (key) DO UPDATE SET answer = excluded.answer, time = excluded.time, kind = excluded.kind, score = excluded.score, rescored = 1,
+      source = excluded.source`)
+    .run(key, WORD[score], new Date().toISOString(), kind, score, source);
   // the "reading" row stays (hidden by the score), so a cleared score puts the book back in "Reading"
   if (state === 'to_send') db.prepare('DELETE FROM book_state WHERE key = ?').run(key);
   const r = countAnswer();
-  log(`score ${score} for book ${key} (${state === 'already_read' ? 'from memory, already read' : kind === 'read' ? 'after reading' : 'from the card'}${old ? ', was ' + old.score : ''})${r.retrain ? ' - retraining the model' : ''}`);
+  const how = byLink ? 'added by link' : state === 'already_read' ? 'from memory, already read' : kind === 'read' ? 'after reading' : 'from the card';
+  log(`score ${score} for book ${key} (${how}${old ? ', was ' + old.score : ''})${r.retrain ? ' - retraining the model' : ''}`);
   return r;
 }
 
 // Clears a score. The book goes back to where it was: to "Reading" when it
 // was scored after reading, otherwise to the recommendations.
+// A book added by link stays hidden from the recommendations; without a score the model does not use it.
 function clearAnswer(key) {
   key = String(key);
-  const old = db.prepare('SELECT kind FROM answers WHERE key = ?').get(key);
+  const old = db.prepare('SELECT kind, source FROM answers WHERE key = ?').get(key);
   if (!old) return false;
   db.prepare('DELETE FROM answers WHERE key = ?').run(key);
+  if (old.source === 'manual' || manual.isManual(key)) {
+    log(`score cleared for book ${key} (added by link) - it stays out of the recommendations`);
+    return true;
+  }
   if (old.kind === 'read' && !stateOf(key)) {
     db.prepare("INSERT INTO book_state (key, state, time) VALUES (?, 'reading', ?)").run(key, new Date().toISOString());
   }
@@ -513,10 +582,50 @@ app.get('/api/list/:name', (req, res) => {
 
 app.post('/api/score', (req, res) => {
   const { key, score } = req.body || {};
-  if (![1, 2, 3, 4, 5].includes(score) || !knownBook(key)) {
+  if (![1, 2, 3, 4, 5].includes(score) || !scorable(key)) {
     return res.status(400).json({ error: 'unknown book, or the score is not a number from 1 to 5' });
   }
   res.json({ ok: true, ...recordScore(key, score) });
+});
+
+// ---- books added by link (page "My scores")
+
+const manualAnswer = () => ({
+  text: ((c.getMeta(db, 'manual_batch') || {}).lines || []).map((l) => l.line).join('\n'),
+  rows: manual.rows().map((r) => Object.assign(r, { waitsTurn: r.state === 'reading' && running !== 'manual' })),
+});
+
+app.get('/api/manual', (req, res) => res.json(manualAnswer()));
+
+// { text }: the pasted lines become the table
+app.post('/api/manual/find', (req, res) => {
+  const text = (req.body || {}).text;
+  if (typeof text !== 'string' || text.length > 100000) return res.status(400).json({ error: 'paste the links as text, one per line' });
+  manual.find(text);
+  res.json(manualAnswer());
+});
+
+app.post('/api/manual/clear', (req, res) => {
+  manual.clearBatch();
+  res.json(manualAnswer());
+});
+
+// { id, score }: the book is added (if it is not yet) and scored; the score is saved at once
+app.post('/api/manual/score', (req, res) => {
+  const { id, score } = req.body || {};
+  if (![1, 2, 3, 4, 5].includes(score) || !/^\d+$/.test(String(id))) return res.status(400).json({ error: 'the score must be a number from 1 to 5' });
+  if (!manual.add(String(id))) return res.status(409).json({ error: 'the details of this book are not known yet; wait until it is found' });
+  const r = recordScore(String(id), score);
+  manual.kick();
+  res.json(Object.assign({ ok: true }, r, manualAnswer()));
+});
+
+// { id }: a failed lookup or a failed download / reading starts again
+app.post('/api/manual/retry', (req, res) => {
+  const { id } = req.body || {};
+  if (!/^\d+$/.test(String(id))) return res.status(400).json({ error: 'unknown book' });
+  manual.retry(String(id));
+  res.json(Object.assign({ ok: true }, manualAnswer()));
 });
 
 app.post('/api/clear', (req, res) => {
@@ -634,4 +743,6 @@ const server = app.listen(cfg.port, cfg.host, () => {
   }
   enqueue('daily');
   setInterval(() => enqueue('daily'), cfg.checkEveryHours * 3600000);
+  // books added by link whose work was cut off when the server stopped
+  manual.kick();
 });

@@ -81,6 +81,20 @@
   .when { color: #6d675d; font-size: 14px; }
   .empty { color: #6d675d; padding: 18px 0; }
   button#showRest { color: #2f6f4f; background: none; border: 0; padding: 11px 0; text-decoration: underline; margin-top: 20px; }
+  .links { display: block; width: 100%; min-height: 110px; font: inherit; font-size: 16px; padding: 10px 12px; border: 1px solid #e2dccf; border-radius: 10px; background: #fffdf8; color: #22201c; -webkit-appearance: none; }
+  .tablewrap { overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 14px 0 0; }
+  table.manual { border-collapse: collapse; width: 100%; font-size: 15px; background: #fffdf8; border: 1px solid #e2dccf; }
+  table.manual th, table.manual td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid #e2dccf; }
+  table.manual th { color: #6d675d; font-weight: 600; white-space: nowrap; }
+  table.manual .t { font-weight: 600; }
+  table.manual .t a { color: inherit; }
+  table.manual .scorebox { margin-top: 0; -webkit-flex-wrap: nowrap; flex-wrap: nowrap; }
+  table.manual .scorebox button { min-width: 44px; margin: 0 4px 0 0; }
+  table.manual .clr { margin: 6px 0 0; min-height: 40px; padding: 7px 14px; font-size: 15px; }
+  .notes { font-size: 14px; color: #6d675d; margin-top: 2px; }
+  .st { font-size: 14px; color: #6d675d; }
+  .st.ready { color: #2f6f4f; font-weight: 600; }
+  .st.bad, .lineerr { color: #a2452f; }
 
   @media (prefers-color-scheme: dark) {
     body { background: #1b1a17; color: #ece8df; }
@@ -95,6 +109,11 @@
     .busy { color: #7fc8a0; }
     .warn { background: #4a3a10; color: #ffe3a1; }
     .hint input { border-color: #3a372f; background: #25231f; color: #ece8df; }
+    .links, table.manual { border-color: #3a372f; background: #25231f; color: #ece8df; }
+    table.manual th, table.manual td { border-color: #3a372f; }
+    table.manual th, .notes, .st { color: #a39c8e; }
+    .st.ready { color: #7fc8a0; }
+    .st.bad, .lineerr { color: #c26a52; }
     .card { background: #25231f; border-color: #3a372f; }
     .chip { background: #34312a; }
     .chip.unread { background: none; border-color: #6d675d; color: #a39c8e; }
@@ -145,6 +164,14 @@
   </div>
 
   <div id="listView" style="display: none">
+    <div id="manualBlock" style="display: none">
+      <h2>Add books by link</h2>
+      <p class="hint">For books that were never recommended. Paste Flibusta links or book numbers, one per line (for example https://flibusta.is/b/123), and press "Find". A score from 1 to 5 is saved at once and counts like a score after reading; a new score replaces an old one. Each scored book is then downloaded and read by the model in the background, one at a time, and the next training uses it. These books, and other editions of them, are never recommended later. A score of 5 does not add the book to your library files.</p>
+      <textarea id="links" class="links" rows="4" placeholder="https://flibusta.is/b/123" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+      <div class="row"><button id="find">Find</button><button id="clearLinks">Clear</button></div>
+      <div id="manualRows"></div>
+      <h2>All my scores</h2>
+    </div>
     <p class="status" id="listStatus">Loading ...</p>
     <div id="list"></div>
   </div>
@@ -451,7 +478,11 @@ function scoreCard(b) {
   if (!b.score) {
     info.appendChild(document.createTextNode('Sent to iBooks ' + when(b.sent) + ' · not scored yet'));
   } else {
-    info.appendChild(document.createTextNode('Score ' + b.score + ' · given ' + when(b.time) + (b.kind === 'read' ? ' · after reading' : ' · from the card only, not read')));
+    info.appendChild(document.createTextNode('Score ' + b.score + ' · given ' + when(b.time) + (b.manual ? ' · added by link' : b.kind === 'read' ? ' · after reading' : ' · from the card only, not read')));
+    if (b.manual) {
+      info.appendChild(document.createTextNode(' · '));
+      info.appendChild(el('span', stateClass(b.manual.state), stateText(b.manual.state, b.manual.error, b.manual.note, false)));
+    }
     if (!b.rescored) {
       info.appendChild(document.createTextNode(' · '));
       info.appendChild(el('span', 'old', 'not rescored (was ' + (b.score >= 4 ? 'Like' : 'Dislike') + ')'));
@@ -459,8 +490,142 @@ function scoreCard(b) {
   }
   box.appendChild(info);
   var row = scoreButtons(box, b, b.score || null, !!b.score);
+  if (b.manual && b.manual.state === 'failed') button(row, 'Retry', 'clr', '/api/manual/retry', { id: b.key }, 'try again');
   siteLink(row, b);
   return box;
+}
+
+// ---- books added by link (page "My scores")
+
+var manualBusy = false; // a book is being looked up, downloaded or read: look again every few seconds
+var linksFilled = false;
+
+// The state of a book added by link, in words.
+function stateText(state, error, note, waitsTurn) {
+  if (state === 'waiting') return 'waiting' + (note ? ' (' + note + ')' : '');
+  if (state === 'downloading') return 'downloading ...';
+  if (state === 'reading') return 'reading' + (note ? ' (' + note + ')' : waitsTurn ? ' (waits for its turn)' : ' ...');
+  if (state === 'ready') return 'ready';
+  if (state === 'failed') return 'failed: ' + (error || 'unknown reason');
+  return '';
+}
+
+function stateClass(state) {
+  return state === 'ready' ? 'st ready' : state === 'failed' ? 'st bad' : 'st';
+}
+
+function cell(tr, text, cls) {
+  var td = el('td', cls, text);
+  tr.appendChild(td);
+  return td;
+}
+
+// Sends one request about the table, then shows the new table and the list below it.
+function manualAct(tr, url, body, what) {
+  if (tr) setDisabled(tr, true);
+  api(url, body, function (err, data) {
+    if (err) {
+      alert('Could not ' + what + ': ' + err.message);
+      if (tr) setDisabled(tr, false);
+      return;
+    }
+    showManual(data);
+    load();
+  });
+}
+
+function manualRow(r) {
+  var tr = el('tr');
+  var td;
+  var i;
+  if (r.error) {
+    td = cell(tr, r.line + ' — ', null);
+    td.appendChild(el('span', 'lineerr', r.error));
+    td.colSpan = 6;
+    return tr;
+  }
+  if (!r.found) {
+    td = cell(tr, 'Book ' + r.id + ': ', null);
+    td.colSpan = 4;
+    td.appendChild(el('span', r.looking ? 'st' : 'st bad', r.looking ? 'looking for the details (the catalog does not have it, so its FB2 file is downloaded) ...' : 'not found: ' + (r.lookupError || 'unknown reason')));
+    cell(tr, '', null);
+    td = cell(tr, '', null);
+    if (!r.looking) {
+      var again = el('button', 'clr', 'Retry');
+      again.onclick = function () {
+        manualAct(tr, '/api/manual/retry', { id: r.id }, 'try again');
+      };
+      td.appendChild(again);
+    }
+    return tr;
+  }
+  cell(tr, r.authors || 'Author not given', null);
+  td = cell(tr, null, 't');
+  var a = el('a', null, r.title || 'No title');
+  a.href = r.link;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  td.appendChild(a);
+  if (r.notes.length) td.appendChild(el('div', 'notes', r.notes.join(' · ')));
+  cell(tr, r.series ? r.series + (r.seriesNo ? ', ' + r.seriesNo : '') : '—', null);
+  cell(tr, r.year || '—', null);
+  td = cell(tr, null, null);
+  var box = el('div', 'scorebox');
+  for (i = 1; i <= 5; i++) {
+    var btn = el('button', i === r.score ? 'on' : null, String(i));
+    btn.onclick = (function (n) {
+      return function () {
+        manualAct(tr, '/api/manual/score', { id: r.id, score: n }, 'save the score');
+      };
+    })(i);
+    box.appendChild(btn);
+  }
+  td.appendChild(box);
+  td = cell(tr, null, null);
+  if (r.state) {
+    td.appendChild(el('div', stateClass(r.state), stateText(r.state, r.stateError, r.stateNote, r.waitsTurn)));
+    if (r.state === 'failed') {
+      var retry = el('button', 'clr', 'Retry');
+      retry.onclick = function () {
+        manualAct(tr, '/api/manual/retry', { id: r.id }, 'try again');
+      };
+      td.appendChild(retry);
+    }
+  } else {
+    td.appendChild(el('div', 'st', 'not scored by link yet'));
+  }
+  return tr;
+}
+
+function showManual(data) {
+  var box = $('manualRows');
+  var i;
+  if (!linksFilled && document.activeElement !== $('links')) {
+    $('links').value = data.text;
+    linksFilled = true;
+  }
+  clear(box);
+  manualBusy = false;
+  for (i = 0; i < data.rows.length; i++) {
+    var r = data.rows[i];
+    if (r.looking || r.state === 'waiting' || r.state === 'downloading' || r.state === 'reading') manualBusy = true;
+  }
+  if (!data.rows.length) return;
+  var wrap = el('div', 'tablewrap');
+  var table = el('table', 'manual');
+  var head = el('tr');
+  var names = ['Author', 'Title', 'Series', 'Year', 'My score', 'State'];
+  for (i = 0; i < names.length; i++) head.appendChild(el('th', null, names[i]));
+  table.appendChild(head);
+  for (i = 0; i < data.rows.length; i++) table.appendChild(manualRow(data.rows[i]));
+  wrap.appendChild(table);
+  box.appendChild(wrap);
+}
+
+function loadManual() {
+  api('/api/manual', null, function (err, data) {
+    if (!err) showManual(data);
+  });
 }
 
 // One book on the page "Already read": a score from memory is possible, never required.
@@ -520,7 +685,9 @@ function render(s) {
 
   var busyText = s.busy
     ? s.busy + ' ...' + (s.waiting.length ? ' Next: ' + s.waiting.join(', ').toLowerCase() + '.' : '')
-    : 'The model retrains after every ' + s.retrainEvery + ' new or changed scores; ' + (s.retrainEvery - st.sinceTraining) + ' to go.';
+    : st.trainWaiting
+      ? 'The model retrains when the books added by link are downloaded and read (' + st.manualPending + ' left).'
+      : 'The model retrains after every ' + s.retrainEvery + ' new or changed scores; ' + (s.retrainEvery - st.sinceTraining) + ' to go.';
   clear($('busy'));
   $('busy').appendChild(document.createTextNode(busyText));
   $('check').disabled = !!s.busy && s.busy.indexOf('Checking') === 0;
@@ -571,10 +738,11 @@ var STATUS = {
   tosend: 'Waiting books, in the order you added them. "Read in iBooks" gets the EPUB file (on the iPad choose "Open in iBooks") and moves the book to "Reading". Come back to this page for the next book.',
   reading: 'Books sent to iBooks, newest first. Give your score after reading: a score given here counts more (weight 5) than a score given from the card only (weight 2).',
   alreadyread: 'Books you dropped with "Already read", newest first. They are never shown in the recommendations again, nor are other editions of the same book, and the model does not learn from them. You may give a score from memory (it counts like a score after reading), but you never have to. "Undo" puts the book back in the recommendations; a score you gave stays.',
-  scores: 'Every book you scored or were sent, newest first. Press a number to give or change a score at any time. Old Likes start as 4 and old Dislikes as 2, marked "not rescored" until you press a number. "Clear score" puts a book back where it was.'
+  scores: 'Every book you scored or were sent, newest first, also the books added by link. Press a number to give or change a score at any time. Old Likes start as 4 and old Dislikes as 2, marked "not rescored" until you press a number. "Clear score" puts a book back where it was; a book added by link stays out of the recommendations.'
 };
 
 function load() {
+  if (view === 'scores') loadManual();
   if (view !== 'home') {
     api('/api/list/' + view, null, function (err, data) {
       clear($('listStatus'));
@@ -615,6 +783,35 @@ if (view !== 'home') {
   $('listView').style.display = '';
   $('check').style.display = 'none';
 }
+if (view === 'scores') $('manualBlock').style.display = '';
+
+$('find').onclick = function () {
+  if (!$('links').value.replace(/\s+/g, '')) {
+    alert('Paste one or more links first, one per line.');
+    return;
+  }
+  $('find').disabled = true;
+  api('/api/manual/find', { text: $('links').value }, function (err, data) {
+    $('find').disabled = false;
+    if (err) {
+      alert('Could not find the books: ' + err.message);
+      return;
+    }
+    linksFilled = true;
+    showManual(data);
+  });
+};
+$('clearLinks').onclick = function () {
+  api('/api/manual/clear', {}, function (err, data) {
+    if (err) {
+      alert('Could not clear the table: ' + err.message);
+      return;
+    }
+    $('links').value = '';
+    linksFilled = true;
+    showManual(data);
+  });
+};
 
 $('addAll').onclick = function () {
   var keys = [];
@@ -650,7 +847,7 @@ window.addEventListener('pageshow', function (e) {
 }, false);
 // while the server is working, look again every few seconds; otherwise once a minute
 setInterval(function () {
-  if (wasBusy) load();
+  if (wasBusy || manualBusy) load();
 }, 4000);
 setInterval(load, 60000);
 </script>

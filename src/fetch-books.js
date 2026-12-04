@@ -562,4 +562,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { main, yearQuota, cellQuota, pickRated, RATED_TARGET };
+module.exports = { main, yearQuota, cellQuota, pickRated, getFb2, RATED_TARGET };

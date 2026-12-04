@@ -162,9 +162,10 @@ function ensureFactsTable(db) {
     how TEXT, updated_at TEXT)`);
 }
 
-const BOOK_TABLES = ['books', 'feed_books', 'matched_books', 'rated_books'];
+const BOOK_TABLES = ['books', 'feed_books', 'matched_books', 'rated_books', 'manual_books'];
 
-function buildFacts(db, cfg) {
+// only: a Set of keys to look up (for one book added by link); every book when it is not given
+function buildFacts(db, cfg, only = null) {
   ensureFactsTable(db);
   if (!fs.existsSync(cfg.catalogPath)) return { books: 0, withVotes: 0, authorRecord: 0, seriesRecord: 0, byName: 0 };
   const cat = openCatalog(cfg);
@@ -241,7 +242,7 @@ function buildFacts(db, cfg) {
     for (const table of BOOK_TABLES) {
       if (!hasTable(db, table)) continue;
       for (const b of db.prepare(`SELECT key, authors, title, series, series_no FROM ${table}`).all()) {
-        if (done.has(b.key)) continue;
+        if (done.has(b.key) || (only && !only.has(b.key))) continue;
         done.add(b.key);
         const id = Number(String(b.key).split('-')[0]);
         const hasId = Number.isInteger(id) && id > 0;

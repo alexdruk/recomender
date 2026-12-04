@@ -73,7 +73,7 @@ TRIES = 3
 WORD = re.compile(r"[^\W_]+(?:[-'’][^\W_]+)*")  # the same as in model/embed.py
 
 TEXT_DIRS = {"liked": DATA / "text-fb2", "feed": DATA / "feed" / "text", "matched": DATA / "matched" / "text",
-             "rated": DATA / "rated" / "text"}
+             "rated": DATA / "rated" / "text", "manual": DATA / "manual" / "text"}
 
 # ---------------------------------------------------------------- the rubric
 
@@ -554,7 +554,8 @@ def background_books(db):
 
 
 def title_of(db, kind, key):
-    r = db.execute(f"SELECT authors, title FROM {'books' if kind == 'liked' else 'feed_books'} WHERE key = ?", (key,)).fetchone()
+    table = {"liked": "books", "manual": "manual_books"}.get(kind, "feed_books")
+    r = db.execute(f"SELECT authors, title FROM {table} WHERE key = ?", (key,)).fetchone()
     if not r:
         return key
     try:

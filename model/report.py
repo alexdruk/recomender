@@ -381,6 +381,13 @@ def build(d):
         ("Background: catalog books with ratings like my library books", i["background_rated"], "2", w["background"]),
         ("Background: feed books I did not answer", i["background_feed"], "2", w["background"]),
     ]
+    # where my scores came from: books I added by link on the page "My scores", or books of the recommendations
+    if "scored_manual" in i:
+        origin = (f'<p class="muted">Where my {i["scored"]:,} scores come from: <b>{i["scored_manual"]:,}</b> '
+                  f'{"was" if i["scored_manual"] == 1 else "were"} given to books I added by link (page "My scores"; they count like a score '
+                  f'after reading), <b>{i["scored_page"]:,}</b> to books from the recommendations.</p>')
+    else:
+        origin = '<p class="muted">Where my scores come from (added by link or from the recommendations) is shown after the next training.</p>'
     groups = d["groups"]
     used = []
     for g in ("text", "style", "genre", "ratings", "record", "reading"):
@@ -432,6 +439,7 @@ def build(d):
 <div class="card"><table><tr><th>Books</th><th class="n">Count</th><th class="n">Target</th><th class="n">Weight</th></tr>
 {"".join(f'<tr><td>{esc(a)}</td><td class="n">{b:,}</td><td class="n">{c}</td><td class="n">{e:g}</td></tr>' for a, b, c, e in data_rows)}
 <tr><td><b>All</b></td><td class="n"><b>{i['books']:,}</b></td><td></td><td></td></tr></table></div>
+{origin}
 <p class="muted">{i['with_votes']:,} of these books have reader votes, {i['with_author_record']:,} have an author record, {i['with_series_record']:,} a series record.
 For a random half ({i['hidden_half']:,} books) the book's own rating was hidden in training, so the model also learns to score books without votes.
 The catalog average for fiction is {i['prior']:.2f}{f", from {ratings['fictionVotes']:,} votes on {ratings['fictionBooks']:,} books" if ratings.get('fictionVotes') else ""}; a book without votes sits exactly there.
