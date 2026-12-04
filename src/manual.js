@@ -45,11 +45,12 @@ function readLine(line) {
   return { error: 'there is no book number in this line' };
 }
 
-// The pasted text -> one entry per line that is not empty. A book named twice is listed once.
+// The typed or pasted text -> one entry per number or link. Numbers and links may be separated by
+// new lines, spaces, commas or semicolons. A book named twice is listed once.
 function readLines(text) {
   const out = [];
   const seen = new Set();
-  for (const raw of String(text || '').split(/\r?\n/)) {
+  for (const raw of String(text || '').split(/[\s,;]+/)) {
     const line = raw.trim();
     if (!line) continue;
     const r = readLine(line);
@@ -168,15 +169,26 @@ function create({ db, cfg, log, onReadyToRead, onChange }) {
     return c.getMeta(db, 'manual_batch') || { lines: [] };
   }
 
-  // "Find": the pasted lines become the table. Books whose details are not known yet are looked up in the background.
-  function find(text) {
-    const lines = readLines(text);
+  // A book number (or a link, or several of them) was entered: the new books go to the top of the table,
+  // the earlier rows stay. A book that is in the table already moves to the top.
+  // Books whose details are not known yet are looked up in the background.
+  function addLines(text) {
+    const fresh = readLines(text);
+    const ids = new Set(fresh.filter((l) => l.id).map((l) => l.id));
+    const texts = new Set(fresh.map((l) => l.line));
+    const old = batch().lines.filter((l) => !(l.id ? ids.has(l.id) : texts.has(l.line)));
+    const lines = fresh.concat(old).slice(0, MAX_LINES);
     c.setMeta(db, 'manual_batch', { lines, time: new Date().toISOString() });
-    for (const l of lines) {
+    for (const l of fresh) {
       if (l.id && !known(l.id) && !(lookups.has(l.id) && lookups.get(l.id).state !== 'failed')) lookups.set(l.id, { state: 'queued' });
     }
     kick();
     return rows();
+  }
+
+  // The small "×" of a row: the row leaves the table (a score that was given stays).
+  function removeLine(line) {
+    c.setMeta(db, 'manual_batch', { lines: batch().lines.filter((l) => l.line !== line), time: new Date().toISOString() });
   }
 
   function clearBatch() {
@@ -390,7 +402,7 @@ function create({ db, cfg, log, onReadyToRead, onChange }) {
     work();
   }
 
-  return { readLine, readLines, find, clearBatch, rows, add, isManual, retry, pending, kick, textDir };
+  return { readLine, readLines, addLines, removeLine, clearBatch, rows, add, isManual, retry, pending, kick, textDir };
 }
 
 module.exports = { create, readLine, readLines, plainError };

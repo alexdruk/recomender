@@ -163,11 +163,14 @@ ollama pull qwen3.5:9b
 ### Add books by link
 
 For books that were never in "Recommended". At the top of **My scores**:
-paste Flibusta links, one per line, and press **Find**. Accepted:
-`https://flibusta.is/b/123`, `https://flibusta.site/b/123`, the same with
+type the book number (the number in `https://flibusta.is/b/123`) and press
+Go or Enter: the book appears at the top of the table at once, and the field
+is empty for the next number. A pasted link is added at once too
+(`https://flibusta.is/b/123`, `https://flibusta.site/b/123`, the same with
 `/read`, `/fb2`, `/epub` or `/download` after the number, `http` instead of
-`https`, or a bare number. Empty lines are skipped; a line without a book
-number gets a message. **Clear** empties the box and the table.
+`https`); several numbers or links pasted together become several rows. A
+number given again moves its row to the top. Text without a book number gets
+a message. **×** takes a row away (a score stays); **Clear table** empties it.
 
 - The table has one row per book: author, title, series and number, year, and
   the five score buttons. The details come from my own tables when the book is

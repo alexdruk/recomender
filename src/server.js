@@ -591,17 +591,24 @@ app.post('/api/score', (req, res) => {
 // ---- books added by link (page "My scores")
 
 const manualAnswer = () => ({
-  text: ((c.getMeta(db, 'manual_batch') || {}).lines || []).map((l) => l.line).join('\n'),
   rows: manual.rows().map((r) => Object.assign(r, { waitsTurn: r.state === 'reading' && running !== 'manual' })),
 });
 
 app.get('/api/manual', (req, res) => res.json(manualAnswer()));
 
-// { text }: the pasted lines become the table
-app.post('/api/manual/find', (req, res) => {
+// { text }: a book number, a link, or several of them; the new books go to the top of the table
+app.post('/api/manual/add', (req, res) => {
   const text = (req.body || {}).text;
-  if (typeof text !== 'string' || text.length > 100000) return res.status(400).json({ error: 'paste the links as text, one per line' });
-  manual.find(text);
+  if (typeof text !== 'string' || !text.trim() || text.length > 100000) return res.status(400).json({ error: 'type a book number' });
+  manual.addLines(text);
+  res.json(manualAnswer());
+});
+
+// { line }: the row leaves the table; a score that was given stays
+app.post('/api/manual/remove', (req, res) => {
+  const line = (req.body || {}).line;
+  if (typeof line !== 'string') return res.status(400).json({ error: 'unknown row' });
+  manual.removeLine(line);
   res.json(manualAnswer());
 });
 

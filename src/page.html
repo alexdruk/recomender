@@ -81,7 +81,10 @@
   .when { color: #6d675d; font-size: 14px; }
   .empty { color: #6d675d; padding: 18px 0; }
   button#showRest { color: #2f6f4f; background: none; border: 0; padding: 11px 0; text-decoration: underline; margin-top: 20px; }
-  .links { display: block; width: 100%; min-height: 110px; font: inherit; font-size: 16px; padding: 10px 12px; border: 1px solid #e2dccf; border-radius: 10px; background: #fffdf8; color: #22201c; -webkit-appearance: none; }
+  .addrow { display: -webkit-flex; display: flex; -webkit-flex-wrap: wrap; flex-wrap: wrap; -webkit-align-items: center; align-items: center; margin: 0; }
+  .addrow button { margin: 8px 10px 0 0; }
+  .bookno { width: 220px; min-height: 48px; margin: 8px 10px 0 0; font: inherit; font-size: 20px; padding: 9px 12px; border: 1px solid #e2dccf; border-radius: 10px; background: #fffdf8; color: #22201c; -webkit-appearance: none; }
+  table.manual .x { min-height: 40px; min-width: 40px; padding: 7px 0; font-size: 17px; color: #6d675d; }
   .tablewrap { overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 14px 0 0; }
   table.manual { border-collapse: collapse; width: 100%; font-size: 15px; background: #fffdf8; border: 1px solid #e2dccf; }
   table.manual th, table.manual td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid #e2dccf; }
@@ -109,7 +112,7 @@
     .busy { color: #7fc8a0; }
     .warn { background: #4a3a10; color: #ffe3a1; }
     .hint input { border-color: #3a372f; background: #25231f; color: #ece8df; }
-    .links, table.manual { border-color: #3a372f; background: #25231f; color: #ece8df; }
+    .bookno, table.manual { border-color: #3a372f; background: #25231f; color: #ece8df; }
     table.manual th, table.manual td { border-color: #3a372f; }
     table.manual th, .notes, .st { color: #a39c8e; }
     .st.ready { color: #7fc8a0; }
@@ -166,9 +169,11 @@
   <div id="listView" style="display: none">
     <div id="manualBlock" style="display: none">
       <h2>Add books by link</h2>
-      <p class="hint">For books that were never recommended. Paste Flibusta links or book numbers, one per line (for example https://flibusta.is/b/123), and press "Find". A score from 1 to 5 is saved at once and counts like a score after reading; a new score replaces an old one. Each scored book is then downloaded and read by the model in the background, one at a time, and the next training uses it. These books, and other editions of them, are never recommended later. A score of 5 does not add the book to your library files.</p>
-      <textarea id="links" class="links" rows="4" placeholder="https://flibusta.is/b/123" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
-      <div class="row"><button id="find">Find</button><button id="clearLinks">Clear</button></div>
+      <p class="hint">For books that were never recommended. Type the book number (the number in https://flibusta.is/b/123) and press Go or Enter: the book appears at the top of the table at once. A pasted link works too. "×" takes a row away (a score stays). A score from 1 to 5 is saved at once and counts like a score after reading; a new score replaces an old one. Each scored book is then downloaded and read by the model in the background, one at a time, and the next training uses it. These books, and other editions of them, are never recommended later. A score of 5 does not add the book to your library files.</p>
+      <form id="addForm" class="addrow" action="/scores">
+        <input id="bookNo" class="bookno" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="Book number" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <button id="clearLinks" type="button">Clear table</button>
+      </form>
       <div id="manualRows"></div>
       <h2>All my scores</h2>
     </div>
@@ -498,7 +503,6 @@ function scoreCard(b) {
 // ---- books added by link (page "My scores")
 
 var manualBusy = false; // a book is being looked up, downloaded or read: look again every few seconds
-var linksFilled = false;
 
 // The state of a book added by link, in words.
 function stateText(state, error, note, waitsTurn) {
@@ -534,6 +538,17 @@ function manualAct(tr, url, body, what) {
   });
 }
 
+// The small "×" at the end of a row: the row leaves the table (a score that was given stays).
+function removeCell(tr, r) {
+  var td = cell(tr, null, null);
+  var x = el('button', 'x', '×');
+  x.title = 'Take this row away';
+  x.onclick = function () {
+    manualAct(tr, '/api/manual/remove', { line: r.line }, 'take the row away');
+  };
+  td.appendChild(x);
+}
+
 function manualRow(r) {
   var tr = el('tr');
   var td;
@@ -542,6 +557,7 @@ function manualRow(r) {
     td = cell(tr, r.line + ' — ', null);
     td.appendChild(el('span', 'lineerr', r.error));
     td.colSpan = 6;
+    removeCell(tr, r);
     return tr;
   }
   if (!r.found) {
@@ -557,6 +573,7 @@ function manualRow(r) {
       };
       td.appendChild(again);
     }
+    removeCell(tr, r);
     return tr;
   }
   cell(tr, r.authors || 'Author not given', null);
@@ -592,18 +609,15 @@ function manualRow(r) {
       td.appendChild(retry);
     }
   } else {
-    td.appendChild(el('div', 'st', 'not scored by link yet'));
+    td.appendChild(el('div', 'st', 'not scored yet'));
   }
+  removeCell(tr, r);
   return tr;
 }
 
 function showManual(data) {
   var box = $('manualRows');
   var i;
-  if (!linksFilled && document.activeElement !== $('links')) {
-    $('links').value = data.text;
-    linksFilled = true;
-  }
   clear(box);
   manualBusy = false;
   for (i = 0; i < data.rows.length; i++) {
@@ -614,7 +628,7 @@ function showManual(data) {
   var wrap = el('div', 'tablewrap');
   var table = el('table', 'manual');
   var head = el('tr');
-  var names = ['Author', 'Title', 'Series', 'Year', 'My score', 'State'];
+  var names = ['Author', 'Title', 'Series', 'Year', 'My score', 'State', ''];
   for (i = 0; i < names.length; i++) head.appendChild(el('th', null, names[i]));
   table.appendChild(head);
   for (i = 0; i < data.rows.length; i++) table.appendChild(manualRow(data.rows[i]));
@@ -785,21 +799,26 @@ if (view !== 'home') {
 }
 if (view === 'scores') $('manualBlock').style.display = '';
 
-$('find').onclick = function () {
-  if (!$('links').value.replace(/\s+/g, '')) {
-    alert('Paste one or more links first, one per line.');
-    return;
-  }
-  $('find').disabled = true;
-  api('/api/manual/find', { text: $('links').value }, function (err, data) {
-    $('find').disabled = false;
+// A book number: Go or Enter adds it to the top of the table at once. A pasted link is added at once too.
+function addBook() {
+  var text = $('bookNo').value.replace(/^\s+|\s+$/g, '');
+  if (!text) return;
+  $('bookNo').value = '';
+  api('/api/manual/add', { text: text }, function (err, data) {
     if (err) {
-      alert('Could not find the books: ' + err.message);
+      alert('Could not add the book: ' + err.message);
+      $('bookNo').value = text;
       return;
     }
-    linksFilled = true;
     showManual(data);
   });
+}
+$('addForm').onsubmit = function () {
+  addBook();
+  return false;
+};
+$('bookNo').oninput = function () {
+  if (/\/b\/\d+/.test($('bookNo').value)) addBook();
 };
 $('clearLinks').onclick = function () {
   api('/api/manual/clear', {}, function (err, data) {
@@ -807,8 +826,7 @@ $('clearLinks').onclick = function () {
       alert('Could not clear the table: ' + err.message);
       return;
     }
-    $('links').value = '';
-    linksFilled = true;
+    $('bookNo').value = '';
     showManual(data);
   });
 };
